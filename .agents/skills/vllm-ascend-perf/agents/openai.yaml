@@ -1,0 +1,4 @@
+interface:
+  display_name: "vLLM Ascend 性能优化"
+  short_description: "Profile and optimize vLLM-Ascend inference"
+  default_prompt: "用 $vllm-ascend-perf 分析我提供的模型代码、服务配置和 profiling，找出关键路径并给出可验证的优化方案。"
