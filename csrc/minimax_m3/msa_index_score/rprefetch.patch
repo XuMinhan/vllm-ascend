@@ -1,0 +1,127 @@
+--- a/arch22/msa_index_score_kernel_arch22.h
++++ b/arch22/msa_index_score_kernel_arch22.h
+@@ -217,7 +217,7 @@
+     __aicore__ inline void ProcessCube()
+     {
++        static_assert(IS_QUANT_V && NATIVE_A8C8 && WIDE_FIXED_SCORE, "key 33 probe only");
+         Catlass::Arch::Resource<ArchTag> resource;
+         BlockMmad blockMmad(resource);
+-        Catlass::Arch::CrossCoreFlagWithReverse<REVERSE_DEPTH> flagSReady{MSA_FLAG_S_READY, MSA_FLAG_S_READY_REVERSE};
+         Catlass::Arch::CrossCoreFlag flagK0{MSA_FLAG_K_READY};
+         Catlass::Arch::CrossCoreFlag flagK1{MSA_FLAG_K_READY_REVERSE};
+@@ -249,4 +249,10 @@
+             bool needLoadQ = true;
+             for (uint32_t st = task.sStileBegin; st < task.sStileEnd; ++st) {
++                static_assert(MSA_WORKSPACE_STAGES == 8U);
++                // A new group can reuse the eight-slot ring only when both
++                // vectors have completed all its previous MTE2 reads.
++                if (tileSeq >= MSA_WORKSPACE_STAGES && tileSeq % 4U == 0U) {
++                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
++                }
+                 const bool needKScratch = StileNeedsKScratch(task, st * MSA_BLOCKS_PER_STILE);
+                 if (needKScratch) {
+@@ -260,7 +266,13 @@
+                              needLoadQ);
+                 needLoadQ = false;
+-                Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(flagSReady);
++                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(MSA_FLAG_S_READY);
+                 ++tileSeq;
+             }
++        }
++        // Drain all reverse events, including at the end of short schedules.
++        const uint32_t used = tileSeq > MSA_WORKSPACE_STAGES ?
++            (tileSeq - MSA_WORKSPACE_STAGES + 4U - 1U) / 4U : 0U;
++        for (uint32_t i = used; i < tileSeq / 4U; ++i) {
++            AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
+         }
+         AscendC::PipeBarrier<PIPE_ALL>();
+@@ -630,5 +642,5 @@
+         // Full native tiles keep the eight-page INT32 S layout. Two adjacent
+         // physical C regions share one Fixpipe; ring indices persist across tiles.
+-        if constexpr (NATIVE_A8C8 && ENABLE_PAIRED_NATIVE) {
++        if constexpr (NATIVE_A8C8 && (ENABLE_PAIRED_NATIVE || WIDE_FIXED_SCORE)) {
+             static_assert(BlockMmad::STAGES >= 2, "paired Fixpipe requires at least two existing L1 slots");
+             if (mActual == MSA_ROW_TILE_M && headDim == MSA_K_TILE) {
+@@ -875,5 +887,5 @@
+                 }
+                 for (uint32_t st = stBegin; st < stEnd; ++st) {
+-                    Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(flagSReady);
++                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY);
+                     const uint32_t stPref = st + MSA_K_SCRATCH_STAGES_A2;
+                     const uint64_t sBase =
+@@ -885,4 +897,7 @@
+                     epilogue.ProcessSTile(gWorkspace_[sBase], task, st * MSA_BLOCKS_PER_STILE, useUnifiedConsumer);
+                     ++tileSeq;
++                    if (tileSeq % 4U == 0U) {
++                        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(MSA_FLAG_S_READY_REVERSE);
++                    }
+                 }
+             } else {
+--- a/arch22/msa_seg_row_max_epilogue_arch22.h
++++ b/arch22/msa_seg_row_max_epilogue_arch22.h
+@@ -54,5 +54,7 @@
+     static constexpr uint32_t UB_OFF_S = 0;
+     static constexpr uint32_t UB_SIZE_S = MSA_ROWS_PER_PASS * MSA_BLOCKS_PER_STILE * MSA_BLOCK_SIZE * sizeof(float);
+-    static constexpr uint32_t UB_OFF_T64 = UB_OFF_S + UB_SIZE_S;
++    // Skew the native FP32 key scales by 256 B relative to S.
++    // The next aligned stage absorbs the padding; the total UB size is unchanged.
++    static constexpr uint32_t UB_OFF_T64 = UB_OFF_S + UB_SIZE_S + (WIDE_FIXED_SCORE ? 128U : 0U);
+     static constexpr uint32_t UB_SIZE_T64 = MSA_REDUCE_ROWS * (MSA_BLOCK_SIZE / 2) * sizeof(float);
+     static constexpr uint32_t UB_OFF_T8 = UB_OFF_T64 + UB_SIZE_T64;
+@@ -63,5 +65,5 @@
+     static constexpr uint32_t SCALE_STAGES = 2;
+     static constexpr uint32_t SCALE_STILE_ELEMS = MSA_BLOCKS_PER_STILE * MSA_BLOCK_SIZE;
+-    static constexpr uint32_t UB_OFF_DEQ = UB_OFF_ROWMAX + UB_SIZE_ROWMAX;
++    static constexpr uint32_t UB_OFF_DEQ = UB_OFF_ROWMAX + UB_SIZE_ROWMAX + (WIDE_FIXED_SCORE ? 128U : 0U);
+     static constexpr uint32_t UB_SIZE_DEQ =
+         (FIXED_SCALE ? SCALE_STAGES * SCALE_STILE_ELEMS : MSA_BLOCK_SIZE) * sizeof(float);
+@@ -305,5 +307,5 @@
+             if (blkBase < task.visibleEndBlk) {
+                 PrepareNativeScales(task, blkBase);
+-                PrefetchNativeScales(task, blkBase);
++                static_assert(WIDE_FIXED_SCORE);
+                 if constexpr ((PREFILL_OPT && GROUP_MASK) || WIDE_FIXED_SCORE) {
+                     ProcessUnifiedRows(gS, task, blkBase, mOff, mSub);
+--- a/arch22/msa_index_score_a8c8_epilogue_arch22.h
++++ b/arch22/msa_index_score_a8c8_epilogue_arch22.h
+@@ -198,4 +198,34 @@
+     AscendC::PipeBarrier<PIPE_V>();
+     AscendC::ResetMask();
++    // A complete historical window has no local or causal mask. Defer the
++    // unchanged per-row FP32 scale and store until the final 8-page pass.
++    if (WIDE_FIXED_SCORE && stageOn_ && !scaleBeforeReduce_ && mSub_ == 64U && numQHeads_ == 1U &&
++        task.qLen == 128 && task.mActual == 128U && task.kvLen % 128 == 0 &&
++        task.initBlocks == 0 && task.localBlocks == 1 && pages == 8U && rows == 16U) {
++        const uint32_t end = stageBlkBase_ + 64U;
++        if (task.sBlkBegin <= stageBlkBase_ && task.sBlkEnd >= end && end <= task.fullEndBlk &&
++            task.startLoc >= static_cast<int32_t>(end) && blkBase >= stageBlkBase_ && blkBase + 8U <= end) {
++            // Same order of FP32 Max, eight-lane block max, eight-lane block max.
++            AscendC::Max<float>(ubT64_, ubS_, ubS_[64], 64, 128, AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
++            AscendC::PipeBarrier<PIPE_V>();
++            AscendC::BlockReduceMax<float, true>(ubT8_, ubT64_, 128, 64, 1, 1, 8);
++            AscendC::PipeBarrier<PIPE_V>();
++            const uint32_t off = (rowOff - mOff_) * 64U + blkBase - stageBlkBase_;
++            AscendC::BlockReduceMax<float, true>(ubStage_[off], ubT8_, 16, 64, 8, 1, 8);
++            AscendC::PipeBarrier<PIPE_V>();
++            if (rowOff + rows == mOff_ + 64U && blkBase + 8U == end) {
++                AscendC::Muls(ubStage_, ubStage_, 1024.0F, 4096);
++                AscendC::PipeBarrier<PIPE_V>();
++                AscendC::Mul<float, true>(ubStage_, ubStage_, fixedQueryBroadcast_, 64, 64,
++                                          AscendC::BinaryRepeatParams(1, 1, 0, 8, 8, 1));
++                AscendC::PipeBarrier<PIPE_V>();
++                AscendC::Maxs(ubStage_, ubStage_, MSA_FILL_VALUE, 4096);
++                AscendC::PipeBarrier<PIPE_V>();
++                AscendC::Adds(ubStage_, ubStage_, 0.0F, 4096);
++                AscendC::PipeBarrier<PIPE_V>();
++            }
++            return;
++        }
++    }
+     ApplyQueryScaleBeforeReduce(rowOff, rows, columns, columns);
+     ApplyFixedMaskByToken(task, blkBase, rowOff, rows, columns);
+@@ -233,4 +263,5 @@
+     uint32_t current = MsaMinU32(MSA_ROWS_PER_PASS, rows);
+     IssueCompactRows(gS, rowOff, current, stage, columns);
++    PrefetchNativeScales(task, blkBase);
+     while (done < rows) {
+         const uint32_t nextOffset = done + current;

@@ -1,0 +1,60 @@
+--- a/arch22/msa_index_score_topk_arch22.h
++++ b/arch22/msa_index_score_topk_arch22.h
+@@ -54,4 +54,13 @@
+         const uint32_t aivNum = coreNum * MSA_AIV_PER_AIC;
+         CacheLens(tiling, qlen, klen);
++        if constexpr (NATIVE_A8C8) {
++            if (lensReady_ && hasCount_ && !writeValues && tiling->batch == 128U && tiling->totalQ == 16384U &&
++                tiling->numQHeads == 1U && tiling->topk == 16U && tiling->strideOutToken == 1040U &&
++                tiling->qMaxSeq == 128U && tiling->kMaxSeq == 131072U && tiling->keyLayout == MSA_KEY_LAYOUT_BBND &&
++                tiling->tableWidth == 1040U && tiling->maxBlocksPerBatch == 1040U && tiling->sparseMode == 3U) {
++                PageTop16(tiling, score, indices, values, qlen, klen, vid, aivNum);
++                return;
++            }
++        }
+         BuildRowMeta(tiling, qlen, klen);
+         const uint32_t rows = tiling->numQHeads * tiling->totalQ;
+@@ -63,4 +72,10 @@
+             const uint32_t head = row / tiling->totalQ;
+             const uint32_t token = row - head * tiling->totalQ;
++            if constexpr (NATIVE_A8C8) {
++                // Each AIV advances by aivNum tokens. Reset on the first row of a new head.
++                if (token < aivNum) {
++                    requestCursor_ = 0;
++                }
++            }
+             SelectRow(tiling, score, indices, values, qlen, klen, head, token, writeValues);
+         }
+@@ -69,3 +84,5 @@
+ private:
++#include "page16.inc"
++
+     __aicore__ inline bool Better(const MsaTopkCand& a, const MsaTopkCand& b) const
+     {
+@@ -226,10 +243,10 @@
+                                        const AscendC::GlobalTensor<int32_t>& qlen,
+                                        const AscendC::GlobalTensor<int32_t>& klen, uint32_t token, int32_t& qLen,
+-                                       int32_t& kvLen, int32_t& tOff) const
++                                       int32_t& kvLen, int32_t& tOff)
+     {
+         qLen = 0;
+         kvLen = 0;
+         tOff = 0;
+-        for (uint32_t b = 0; b < tiling->batch; ++b) {
++        for (uint32_t b = NATIVE_A8C8 ? requestCursor_ : 0U; b < tiling->batch; ++b) {
+             const int32_t qStart = LensAt(qUb_, qlen, b);
+             int32_t qCur = LensAt(qUb_, qlen, b + 1) - qStart;
+@@ -243,4 +260,7 @@
+             if (static_cast<int32_t>(token) < qStart || static_cast<int32_t>(token) >= qEnd) {
+                 continue;
++            }
++            if constexpr (NATIVE_A8C8) {
++                requestCursor_ = b;
+             }
+             tOff = static_cast<int32_t>(token) - qStart;
+@@ -893,4 +913,5 @@
+     uint32_t worst_ = 0;
+     bool lensReady_ = false;
++    uint32_t requestCursor_ = 0;
+     bool rowMetaReady_ = false;
+     bool hasCount_ = false;
