@@ -720,32 +720,17 @@ def _pack_sharded_index_pages(
 ) -> torch.Tensor:
     score_args = (idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None)
     key = kv[0] if isinstance(kv, (tuple, list)) else kv
-    tokens = idx_q.shape[0]
-    if (
-        key.dtype in (torch.int8, torch.bfloat16)
-        and can_pack_page_scores(local_table.shape[1], topk)
-        and tokens == page_limits.numel()
-        and 0 < local_seq_lens.numel() <= tokens
-        and tokens % local_seq_lens.numel() == 0
-    ):
+    if key.dtype in (torch.int8, torch.bfloat16) and can_pack_page_scores(local_table.shape[1], topk):
         # Both C8 and BF16 return FP32 scores in the same layout.
         scores = _minimax_m3_index_score(*score_args)
         return pack_page_scores(
-            scores,
-            local_seq_lens,
-            page_limits,
-            world_size,
-            rank,
-            topk,
-            init_blocks,
-            _MSA_INDEX_BLOCK_SIZE,
+            scores, local_seq_lens, page_limits, world_size, rank, topk, init_blocks, _MSA_INDEX_BLOCK_SIZE
         )
 
     columns, values = _minimax_m3_index_score_topk(*score_args, topk=topk, return_values=True)
-    heads, tokens, _ = columns.shape
     return pack_local_candidates(
-        columns.reshape(heads * tokens, 1, topk),
-        cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
+        columns.reshape(-1, 1, topk),
+        cast(torch.Tensor, values).reshape(-1, 1, topk),
         world_size,
         rank,
         1,
