@@ -1602,16 +1602,14 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     dtype=torch.float32,
                     device=query.device,
                 )
-            decode_q = q[:num_decode_tokens]
             decoded = minimax_m3_sparse_attn_decode(
-                decode_q,
+                q[:num_decode_tokens],
                 decode_cache,
                 decode_topk,
                 d.block_table,
                 d.seq_lens,
                 self.num_kv_heads,
                 self.scale,
-                output[:num_decode_tokens].view_as(decode_q) if output is not None else None,
                 d.decode_query_len,
                 block_size=self.block_size,
                 select_num_idx=decode_select_num_idx,
@@ -1623,6 +1621,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             )
             if output is None:
                 return decoded.flatten(1)
+            output[:num_decode_tokens].view_as(decoded).copy_(decoded)
 
         # Only a complete decode omits the destination and returns above.
         output = cast(torch.Tensor, output)
