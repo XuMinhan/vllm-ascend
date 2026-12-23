@@ -15,6 +15,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import decode_block_counts, index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
+from vllm_ascend.ops.triton.msa.pack_page_scores import can_pack_page_scores, pack_page_scores
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_key_lengths,
     pack_local_candidates,
@@ -732,20 +733,38 @@ def minimax_m3_index_decode_sharded(
         local_table = local_table.repeat_interleave(decode_query_len, dim=0)
         local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
         cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
-    columns, values = _minimax_m3_index_score_topk(
-        idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
-    )
-
-    heads, tokens, _ = columns.shape
-    packed = pack_local_candidates(
-        columns.reshape(heads * tokens, 1, topk),
-        cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
-        group.world_size,
-        group.rank_in_group,
-        1,
-        page_limits=local_page_limits,
-        init_blocks=init_blocks,
-    )
+    score_args = (idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None)
+    if (
+        isinstance(kv, (tuple, list))
+        and kv[0].dtype == torch.int8
+        and can_pack_page_scores(local_table.shape[1], topk)
+        and idx_q.shape[0] == local_page_limits.numel()
+    ):
+        # C8 can return raw scores. Select local pages directly into the exchange buffer.
+        scores = _minimax_m3_index_score(*score_args)
+        tokens = scores.shape[1]
+        packed = pack_page_scores(
+            scores,
+            local_seq_lens,
+            local_page_limits,
+            group.world_size,
+            group.rank_in_group,
+            topk,
+            init_blocks,
+            _MSA_INDEX_BLOCK_SIZE,
+        )
+    else:
+        columns, values = _minimax_m3_index_score_topk(*score_args, topk=topk, return_values=True)
+        heads, tokens, _ = columns.shape
+        packed = pack_local_candidates(
+            columns.reshape(heads * tokens, 1, topk),
+            cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
+            group.world_size,
+            group.rank_in_group,
+            1,
+            page_limits=local_page_limits,
+            init_blocks=init_blocks,
+        )
     gathered = group.all_gather(packed, dim=0)
     return merge_index_pages(
         gathered,
