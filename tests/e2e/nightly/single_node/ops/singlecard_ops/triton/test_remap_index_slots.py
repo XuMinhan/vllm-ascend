@@ -58,19 +58,24 @@ def test_remap_index_slots_and_replay(shards, rank, num_slots, source_dtype, out
 
 @pytest.mark.parametrize("shards,rank,query_len,local_blocks", [(2, 0, 1, 0), (4, 2, 8, 1)])
 def test_prepare_index_decode(shards, rank, query_len, local_blocks):
-    lengths = torch.tensor([0, 127, 128, 129, 257, 513, 1028, 4096, 131072], dtype=torch.int32).repeat(4)
-    slots = (torch.arange(lengths.numel() * query_len) * 131 - 1).npu()
-    output = torch.empty_like(slots)
-    context = torch.empty_like(lengths, device="npu")
-    local = torch.empty_like(context)
-    limits = torch.full((slots.numel() + 1,), -1, dtype=torch.int32, device="npu")
-    prepare_index_decode(slots, output, lengths.npu(), context, local, limits, shards, rank, query_len, local_blocks)
+    seq_lens = torch.tensor([0, 127, 128, 129, 257, 513, 1028, 4096, 131072], dtype=torch.int32).repeat(4)
+    limits = torch.empty(1024, dtype=torch.int32, device="npu")
+    # Shrink from 288 to 120 speculative rows with whole inactive tiles.
+    for lengths in (seq_lens, seq_lens[:15]):
+        slots = (torch.arange(lengths.numel() * query_len) * 131 - 1).npu()
+        output = torch.empty_like(slots)
+        context = torch.empty_like(lengths, device="npu")
+        local = torch.empty_like(context)
+        limits[slots.numel() :].fill_(-1)
+        prepare_index_decode(
+            slots, output, lengths.npu(), context, local, limits, shards, rank, query_len, local_blocks
+        )
 
-    scored = (lengths - 1).clamp_min(0) // 128 * 128 if local_blocks else lengths
-    visible = lengths[:, None] - torch.arange(query_len - 1, -1, -1)
-    pages = ((visible + 127) // 128 - local_blocks).clamp_min(0)
-    assert torch.equal(output, remap_index_slots(slots, torch.empty_like(slots), shards, rank))
-    assert torch.equal(context.cpu(), lengths - query_len)
-    assert torch.equal(local.cpu(), local_visible_lengths(scored, shards, rank, 128))
-    assert torch.equal(limits[:-1].cpu(), local_visible_lengths(pages.flatten(), shards, rank, 1))
-    assert limits[-1].item() == 0
+        scored = (lengths - 1).clamp_min(0) // 128 * 128 if local_blocks else lengths
+        visible = lengths[:, None] - torch.arange(query_len - 1, -1, -1)
+        pages = ((visible + 127) // 128 - local_blocks).clamp_min(0)
+        assert torch.equal(output, remap_index_slots(slots, torch.empty_like(slots), shards, rank))
+        assert torch.equal(context.cpu(), lengths - query_len)
+        assert torch.equal(local.cpu(), local_visible_lengths(scored, shards, rank, 128))
+        assert torch.equal(limits[: slots.numel()].cpu(), local_visible_lengths(pages.flatten(), shards, rank, 1))
+        assert not limits[slots.numel() :].cpu().any()
