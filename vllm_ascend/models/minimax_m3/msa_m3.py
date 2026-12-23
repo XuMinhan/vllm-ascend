@@ -630,7 +630,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
-                fused_index = sharded and active_decodes > 0 and not num_prefills and seq_lens.device.type == "npu"
+                fused_index = sharded and active_decodes > 0 and not num_prefills
                 if fused_index:
                     local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
                     local_page_limits = self.local_page_limit_buffer[: active_decodes * decode_query_len]

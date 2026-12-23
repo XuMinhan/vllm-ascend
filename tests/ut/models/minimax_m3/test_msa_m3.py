@@ -1504,6 +1504,8 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
 
     lengths = MagicMock(side_effect=fill_local_lengths)
     remap = MagicMock()
+    prepare = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "prepare_index_decode", prepare)
     monkeypatch.setattr(msa_m3_module, "build_local_key_lengths", lengths)
     monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
     span = 128 * tp * n
@@ -1536,6 +1538,7 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     for step in range(2):
         lengths.reset_mock()
         remap.reset_mock()
+        prepare.reset_mock()
         common.block_table_tensor.add_(step)
         global_lengths = common.seq_lens[:active]
         if local_blocks:
@@ -1547,12 +1550,22 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         )
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
         torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
-        remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+        decode = metadata.decode
+        if active and not split[1]:
+            slots = common.slot_mapping, metadata.slot_mapping
+            lens = decode.seq_lens, decode.context_lens, decode.local_seq_lens
+            prepare.assert_called_once_with(
+                *slots, *lens, builder.local_page_limit_buffer, tp, rank, query_len, local_blocks
+            )
+            remap.assert_not_called()
+            lengths.assert_not_called()
+        else:
+            prepare.assert_not_called()
+            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
         buffers = [metadata.slot_mapping, builder.context_len_buffer, builder.index_query_offsets]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
-        if active:
-            decode = metadata.decode
+        if active and split[1]:
             lengths.assert_called_once()
             torch.testing.assert_close(decode.local_seq_lens, local_visible_lengths(global_lengths, tp, rank, 128))
             assert lengths.call_args.args[0].data_ptr() == builder.local_seq_lens_buffer.data_ptr()
@@ -1562,6 +1575,7 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
             expected_limits = local_visible_lengths((visible - local_blocks).clamp_min(0), tp, rank, 1).flatten()
             torch.testing.assert_close(decode.local_page_limits, expected_limits, rtol=0, atol=0)
             assert (builder.local_page_limit_buffer[expected_limits.numel() :] == 0).all()
+        if active:
             assert n != 1 or decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
             buffers += [
                 decode.block_table,
