@@ -630,34 +630,25 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
-                fused_index = (
-                    sharded
-                    and active_decodes > 0
-                    and num_prefills == 0
-                    and decode_seq_lens.device.type == "npu"
-                    and decode_seq_lens.dtype == torch.int32
-                    and decode_seq_lens.is_contiguous()
-                    and group_slots.is_contiguous()
-                )
-                if not fused_index:
+                fused_index = sharded and active_decodes > 0 and not num_prefills and seq_lens.device.type == "npu"
+                if fused_index:
+                    local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
+                    local_page_limits = self.local_page_limit_buffer[: active_decodes * decode_query_len]
+                    prepare_index_decode(
+                        group_slots.contiguous(),
+                        slot_mapping,
+                        decode_seq_lens.contiguous(),
+                        decode_context_lens,
+                        local_seq_lens,
+                        self.local_page_limit_buffer,
+                        self.index_page_shards,
+                        self.index_page_rank,
+                        decode_query_len,
+                        self.local_blocks,
+                    )
+                else:
                     decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
-            if fused_index:
-                assert decode_context_lens is not None
-                local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
-                local_page_limits = self.local_page_limit_buffer[: active_decodes * decode_query_len]
-                prepare_index_decode(
-                    group_slots,
-                    slot_mapping,
-                    decode_seq_lens,
-                    decode_context_lens,
-                    local_seq_lens,
-                    self.local_page_limit_buffer,
-                    self.index_page_shards,
-                    self.index_page_rank,
-                    decode_query_len,
-                    self.local_blocks,
-                )
-            elif sharded and active_decodes > 0:
+            if sharded and active_decodes > 0 and not fused_index:
                 self.local_page_limit_buffer.zero_()
                 assert decode_context_lens is not None
                 # A forced recent page need not participate in scoring; without
