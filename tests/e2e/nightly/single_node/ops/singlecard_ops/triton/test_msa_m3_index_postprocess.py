@@ -641,9 +641,11 @@ def test_sorted_topk_unaligned_multihead_repeated(init_blocks: int, local_blocks
             raise
 
 
-@pytest.mark.parametrize("query_len,heads,width", [(1, 1, 0), (8, 1, 32), (8, 2, 4)])
-def test_decode_gbsa_block_counts(query_len, heads, width):
-    lengths = torch.tensor([0, 127, 128, 129, 1028, 4096], dtype=torch.int32)
+@pytest.mark.parametrize(
+    "query_len,heads,width,repeats", [(1, 1, 0, 1), (1, 1, 32, 1), (8, 1, 32, 1), (8, 2, 4, 1), (8, 2, 32, 6)]
+)
+def test_decode_gbsa_block_counts(query_len, heads, width, repeats):
+    lengths = torch.tensor([0, 127, 128, 129, 1028, 4096], dtype=torch.int32).repeat(repeats)
     counts = msa_m3_npu._decode_gbsa_block_counts(lengths.npu(), query_len, heads, 16, width)
     visible = lengths[:, None] - torch.arange(query_len - 1, -1, -1)
     expected = (torch.arange(min(16, width)) * 128 < visible[..., None]).sum(-1, dtype=torch.int32)
