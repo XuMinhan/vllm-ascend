@@ -1551,12 +1551,12 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
             torch.Tensor | None,
         ],
-        output: torch.Tensor,
+        output: torch.Tensor | None,
     ) -> torch.Tensor:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
-            return output
+            return cast(torch.Tensor, output)
         main_md = attn_metadata[layer.layer_name]
         assert isinstance(main_md, AscendMiniMaxM3SparseMetadata)
         decode_topk, prefill_topk, decode_select_num_idx = topk_idx
@@ -1576,7 +1576,6 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             fp4_scales = (ks, vs)
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
-        out = output[:num_tokens].view(-1, self.num_heads, hd)
 
         int8_scales = {}
         if self.kv_cache_dtype == "int8":
@@ -1603,15 +1602,16 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     dtype=torch.float32,
                     device=query.device,
                 )
-            minimax_m3_sparse_attn_decode(
-                q[:num_decode_tokens],
+            decode_q = q[:num_decode_tokens]
+            decoded = minimax_m3_sparse_attn_decode(
+                decode_q,
                 decode_cache,
                 decode_topk,
                 d.block_table,
                 d.seq_lens,
                 self.num_kv_heads,
                 self.scale,
-                out[:num_decode_tokens],
+                output[:num_decode_tokens].view_as(decode_q) if output is not None else None,
                 d.decode_query_len,
                 block_size=self.block_size,
                 select_num_idx=decode_select_num_idx,
@@ -1621,8 +1621,13 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
                 **int8_scales,
             )
+            if output is None:
+                return decoded.flatten(1)
 
+        # Only a complete decode omits the destination and returns above.
+        output = cast(torch.Tensor, output)
         if main_md.num_prefills > 0:
+            out = output[:num_tokens].view_as(q)
             p = main_md.prefill
             assert p is not None and prefill_topk is not None
             prefill_counts = None
@@ -2126,34 +2131,31 @@ def minimax_m3_sparse_forward_fake(
 
 
 def minimax_m3_fused_sparse_forward(
-    qkv: torch.Tensor,
-    positions: torch.Tensor,
-    attn_output: torch.Tensor,
-    layer_name: str,
-    index_qk: torch.Tensor | None = None,
-) -> None:
+    qkv: torch.Tensor, positions: torch.Tensor, q_size: int, layer_name: str, index_qk: torch.Tensor | None = None
+) -> torch.Tensor:
     forward_context = get_forward_context()
+    shape = (qkv.shape[0], q_size)
     if not isinstance(forward_context.attn_metadata, dict):
-        attn_output.zero_()
-        return
+        return qkv.new_zeros(shape)
     layer = forward_context.no_compile_layers[layer_name]
-    layer._run_fused_sparse_attention(qkv, positions, attn_output, index_qk)
+    md = forward_context.attn_metadata[layer_name]
+    # Only a full decode covers every output row. Mixed and padded batches
+    # still need the original destination for the disjoint slices.
+    direct = md.num_decodes > 0 and md.num_prefills == 0 and md.num_decode_tokens == shape[0]
+    output = None if direct else qkv.new_empty(shape)
+    return layer._run_fused_sparse_attention(qkv, positions, output, index_qk)
 
 
 def minimax_m3_fused_sparse_forward_fake(
-    qkv: torch.Tensor,
-    positions: torch.Tensor,
-    attn_output: torch.Tensor,
-    layer_name: str,
-    index_qk: torch.Tensor | None = None,
-) -> None:
-    return
+    qkv: torch.Tensor, positions: torch.Tensor, q_size: int, layer_name: str, index_qk: torch.Tensor | None = None
+) -> torch.Tensor:
+    return qkv.new_empty((qkv.shape[0], q_size))
 
 
 direct_register_custom_op(
     op_name="minimax_m3_fused_sparse_forward",
     op_func=minimax_m3_fused_sparse_forward,
-    mutates_args=["attn_output"],
+    mutates_args=[],
     fake_impl=minimax_m3_fused_sparse_forward_fake,
     dispatch_key="PrivateUse1",
 )
