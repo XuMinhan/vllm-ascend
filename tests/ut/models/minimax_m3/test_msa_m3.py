@@ -2854,6 +2854,33 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypat
         assert "query_scale" not in kwargs and "key_scale" not in kwargs
 
 
+@pytest.mark.parametrize("dtype,width", [(torch.int8, 260), (torch.bfloat16, 129)])
+def test_sharded_index_raw_scores(monkeypatch, dtype, width):
+    key = torch.empty(1, 128, 128, dtype=dtype)
+    kv = (key, torch.ones(1, 128, 1)) if dtype == torch.int8 else key
+    scores = torch.empty(4, 8, width)
+    pack = MagicMock()
+    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_index_score", lambda *args: scores)
+    monkeypatch.setattr(msa_m3_npu_module, "pack_page_scores", pack)
+    lengths = torch.tensor([128], dtype=torch.int32)
+    limits = torch.ones(8, dtype=torch.int32)
+    result = msa_m3_npu_module._pack_sharded_index_pages(
+        torch.empty(8, 4, 128),
+        kv,
+        torch.zeros(1, width, dtype=torch.int32),
+        torch.tensor([0, 8]),
+        lengths,
+        torch.zeros(1, dtype=torch.int32),
+        4,
+        1,
+        topk=16,
+        page_limits=limits,
+        init_blocks=0,
+    )
+    pack.assert_called_once_with(scores, lengths, limits, 4, 1, 16, 0, 128)
+    assert result is pack.return_value
+
+
 @pytest.mark.parametrize("error", [TypeError, RuntimeError])
 def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, error):
     failure = error("operator failure")

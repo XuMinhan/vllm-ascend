@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pack sharded C8 candidate scores for the existing cross-rank merge."""
+"""Pack sharded C8 and BF16 candidate scores for the existing cross-rank merge."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -16,7 +16,8 @@ _MAX_PAIRS = 256 // 8  # Limit each output row to 256 bytes of (page, score) pai
 
 def can_pack_page_scores(width: int, topk: int) -> bool:
     """The candidate vector uses tl.arange and must fit in a single row."""
-    return topk & (topk - 1) == 0 and topk <= _MAX_PAIRS and topk <= width <= _SORT_ELEMENTS // _MIN_ROWS
+    # The smallest sort covers 4 * K columns, at least one 32-column group.
+    return 8 <= topk <= _MAX_PAIRS and topk & (topk - 1) == 0 and topk <= width <= _SORT_ELEMENTS // _MIN_ROWS
 
 
 @triton.jit
@@ -71,12 +72,12 @@ def _pack_page_scores(
         ids = tl.broadcast_to(cols[None, :], (R, K))
         vals = tl.load(scores_ptr + offset[:, None] * STRIDE + ids, valid[:, None], -float("inf"))
     else:
-        # Keep the smallest sort close to K. Intermediate rows need at
-        # most half a full tile. The last branch covers the padded tail.
+        # Keep the smallest sort close to K. Round the half tile up to a full
+        # 32-column sort group as well, including odd group counts.
         if peak <= K * 4:
             ids, vals = _select_page_scores(scores_ptr, offset, pages, STRIDE, K, R, min(W, 4 * K))
-        elif peak <= W // 2:
-            ids, vals = _select_page_scores(scores_ptr, offset, pages, STRIDE, K, R, max(W // 2, K))
+        elif peak <= ((W + 63) // 64) * 32:
+            ids, vals = _select_page_scores(scores_ptr, offset, pages, STRIDE, K, R, max(((W + 63) // 64) * 32, K))
         else:
             ids, vals = _select_page_scores(scores_ptr, offset, pages, STRIDE, K, R, W)
     global_id = ids * SHARDS + rank
@@ -104,8 +105,10 @@ def pack_page_scores(
     """
     heads, tokens, width = scores.shape
     out = scores.new_empty((heads * tokens, topk, 2), dtype=torch.int32)
-    tile = triton.next_power_of_2(width)
-    rows = min(_MAX_ROWS, _SORT_ELEMENTS // tile)
+    # Ascend sorts 32 columns at a time. Keep the row count a power of two
+    # without padding a 260-column table all the way to 512.
+    tile = triton.cdiv(width, 32) * 32
+    rows = min(_MAX_ROWS, _SORT_ELEMENTS // triton.next_power_of_2(tile))
     _pack_page_scores[(triton.cdiv(tokens, rows), heads)](
         scores.contiguous(),
         lengths.contiguous(),

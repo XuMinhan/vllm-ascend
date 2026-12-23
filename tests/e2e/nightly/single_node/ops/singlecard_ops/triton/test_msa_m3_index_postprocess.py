@@ -27,7 +27,7 @@ from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, pack
 
 @pytest.mark.parametrize(
     "batch,query_len,width,topk,world",
-    [(11, 1, 96, 8, 2), (40, 8, 260, 16, 4), (13, 8, 260, 16, 4), (10, 3, 512, 32, 4)],
+    [(11, 1, 96, 8, 2), (7, 3, 129, 16, 2), (40, 8, 260, 16, 4), (13, 8, 260, 16, 4), (10, 3, 512, 32, 4)],
 )
 def test_pack_page_scores(batch, query_len, width, topk, world):
     """Compare unordered packed pairs against a stable sort, including cutoff ties."""
