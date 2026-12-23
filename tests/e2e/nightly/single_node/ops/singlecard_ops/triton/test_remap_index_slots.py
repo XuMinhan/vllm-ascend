@@ -5,7 +5,8 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
+from vllm_ascend.ops.triton.msa.remap_index_slots import prepare_index_decode, remap_index_slots
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -53,3 +54,46 @@ def test_remap_index_slots_and_replay(shards, rank, num_slots, source_dtype, out
         torch.testing.assert_close(source.cpu(), current_values, rtol=0, atol=0)
         assert (source.data_ptr(), output.data_ptr()) == addresses
         assert storage[0].item() == storage[-1].item() == -123
+
+
+@pytest.mark.parametrize("shards,rank", [(s, r) for s in (2, 4, 8) for r in range(s)])
+@pytest.mark.parametrize(
+    "batch,query_len,local_blocks,capacity",
+    [(1, 1, 0, 1), (15, 8, 1, 256), (36, 8, 4, 1024), (32, 8, 0, 256), (85, 3, 2, 257)],
+)
+def test_prepare_index_decode(shards, rank, batch, query_len, local_blocks, capacity):
+    page = 128
+    lengths = torch.tensor([129, 0, 127, 128, 513, 1028, 4096, 131072], dtype=torch.int32)
+    lengths = lengths.repeat((batch + 7) // 8)[:batch]
+    slots = torch.arange(batch * query_len, dtype=torch.int64) * 131
+    slots[::7] = -1
+    slots[-1] = (1 << 33) + page * rank + 127
+    source = slots.npu()
+    output = torch.empty_like(source)
+    context = torch.empty(batch, dtype=torch.int32, device="npu")
+    local = torch.empty_like(context)
+    storage = torch.full((capacity + 2,), -7, dtype=torch.int32, device="npu")
+
+    # Reuse the same allocation for a shorter batch. No old page limits may survive.
+    for n in (batch, 1):
+        seq = lengths[:n].npu()
+        prepare_index_decode(
+            source, output, seq, context[:n], local[:n], storage[1:-1], shards, rank, query_len, local_blocks
+        )
+        scored = lengths[:n]
+        if local_blocks:
+            scored = (scored - 1).clamp_min(0) // page * page
+        visible = lengths[:n, None] - torch.arange(query_len - 1, -1, -1, dtype=torch.int32)
+        pages = ((visible + page - 1) // page - local_blocks).clamp_min(0)
+        expected = torch.zeros(capacity, dtype=torch.int32)
+        expected[: n * query_len] = local_visible_lengths(pages.flatten(), shards, rank, 1)
+        assert torch.equal(storage[1:-1].cpu(), expected)
+        assert storage[0].item() == storage[-1].item() == -7
+        assert torch.equal(context[:n].cpu(), lengths[:n] - query_len)
+        assert torch.equal(local[:n].cpu(), local_visible_lengths(scored, shards, rank, page))
+        assert torch.equal(seq.cpu(), lengths[:n])
+
+    owned = (slots >= 0) & (slots // page % shards == rank)
+    expected_slots = torch.where(owned, slots // (shards * page) * page + slots % page, -1)
+    assert torch.equal(output.cpu(), expected_slots)
+    assert torch.equal(source.cpu(), slots)

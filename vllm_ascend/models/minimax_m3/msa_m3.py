@@ -77,7 +77,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
-from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
+from vllm_ascend.ops.triton.msa.remap_index_slots import prepare_index_decode, remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
@@ -615,8 +615,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
 
         decode_metadata: AscendMiniMaxM3IndexerDecodeMetadata | None = None
         active_decodes = 0
-        if sharded:
-            self.local_page_limit_buffer.zero_()
+        fused_index = False
         if num_decodes > 0:
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
             decode_query_len = int(query_lens_cpu[0].item())
@@ -631,8 +630,35 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
-                decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
-            if sharded and active_decodes > 0:
+                fused_index = (
+                    sharded
+                    and active_decodes > 0
+                    and num_prefills == 0
+                    and decode_seq_lens.device.type == "npu"
+                    and decode_seq_lens.dtype == torch.int32
+                    and decode_seq_lens.is_contiguous()
+                    and group_slots.is_contiguous()
+                )
+                if not fused_index:
+                    decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
+            if fused_index:
+                assert decode_context_lens is not None
+                local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
+                local_page_limits = self.local_page_limit_buffer[: active_decodes * decode_query_len]
+                prepare_index_decode(
+                    group_slots,
+                    slot_mapping,
+                    decode_seq_lens,
+                    decode_context_lens,
+                    local_seq_lens,
+                    self.local_page_limit_buffer,
+                    self.index_page_shards,
+                    self.index_page_rank,
+                    decode_query_len,
+                    self.local_blocks,
+                )
+            elif sharded and active_decodes > 0:
+                self.local_page_limit_buffer.zero_()
                 assert decode_context_lens is not None
                 # A forced recent page need not participate in scoring; without
                 # forcing, retain its visible tokens for native local TopK.
@@ -682,8 +708,10 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 local_page_limits=local_page_limits,
             )
 
-        if sharded:
-            remap_index_slots(group_slots, slot_mapping, self.index_page_shards, self.index_page_rank)
+        if sharded and not fused_index:
+            if not active_decodes:
+                self.local_page_limit_buffer.zero_()
+            remap_index_slots(group_slots.contiguous(), slot_mapping, self.index_page_shards, self.index_page_rank)
         return AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
