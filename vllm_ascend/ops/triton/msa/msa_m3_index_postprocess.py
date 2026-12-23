@@ -289,9 +289,7 @@ def decode_block_counts(
     """Build the causal count matrix for a uniform decode batch without intermediate tensors."""
     tokens = seq_lens.numel() * query_len
     counts = seq_lens.new_empty((num_kv_heads, tokens))
-    # Reuse the 256-element vector tile for consecutive queries of each KV head.
-    tile = _PREPARE_TILE
-    _decode_block_counts_kernel[(triton.cdiv(tokens, tile), num_kv_heads)](
-        seq_lens, counts, tokens, query_len, limit, page_size, tile
+    _decode_block_counts_kernel[(triton.cdiv(tokens, _PREPARE_TILE), num_kv_heads)](
+        seq_lens, counts, tokens, query_len, limit, page_size, _PREPARE_TILE
     )
     return counts
