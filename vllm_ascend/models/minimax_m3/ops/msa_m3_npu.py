@@ -205,17 +205,9 @@ def _decode_gbsa_block_counts(
 ) -> torch.Tensor:
     # Match the causal validity mask in index_decode_topk_fused, including
     # zero-length graph padding and each speculative token's query offset.
-    if seq_lens.device.type == "npu":
-        return decode_block_counts(
-            seq_lens.contiguous(), query_len, num_kv_heads, min(topk, logical_block_count), _MSA_INDEX_BLOCK_SIZE
-        )
-    offsets = torch.arange(query_len, dtype=torch.int32, device=seq_lens.device)
-    visible_blocks = torch.div(
-        seq_lens[:, None] - query_len + offsets + _MSA_INDEX_BLOCK_SIZE,
-        _MSA_INDEX_BLOCK_SIZE,
-        rounding_mode="floor",
-    ).clamp_(0, min(topk, logical_block_count))
-    return visible_blocks.reshape(1, -1).expand(num_kv_heads, -1).contiguous()
+    return decode_block_counts(
+        seq_lens.contiguous(), query_len, num_kv_heads, min(topk, logical_block_count), _MSA_INDEX_BLOCK_SIZE
+    )
 
 
 @torch.no_grad()
