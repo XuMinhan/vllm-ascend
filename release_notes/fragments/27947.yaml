@@ -1,0 +1,8 @@
+pr: 27947
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3 now computes the visible block counts for sparse attention in
+      one pass during decode. On Ascend A3 with eight queries per request,
+      this reduced count preparation time by 62–63% for batches of 15 and
+      36 requests.
