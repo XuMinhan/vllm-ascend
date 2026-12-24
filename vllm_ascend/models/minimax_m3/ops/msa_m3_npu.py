@@ -15,6 +15,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import decode_block_counts, index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
+from vllm_ascend.ops.triton.msa.pack_page_scores import can_pack_page_scores, pack_page_scores
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_key_lengths,
     pack_local_candidates,
