@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 

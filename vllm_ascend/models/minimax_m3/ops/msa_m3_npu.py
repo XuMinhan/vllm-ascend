@@ -8,6 +8,7 @@ from inspect import signature
 from typing import Any, cast
 
 import torch
+import torch.distributed
 import torch_npu
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator
