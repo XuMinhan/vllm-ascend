@@ -860,8 +860,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 topk_idx = self.indexer(index_query, packed_query)
             else:
                 topk_idx = self.indexer(index_query)
-            self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+            result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        return result
 
     def agmm_with_residual(
         self, x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor
