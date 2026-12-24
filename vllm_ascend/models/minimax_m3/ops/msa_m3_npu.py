@@ -709,6 +709,41 @@ def minimax_m3_index_prefill(
     )
 
 
+def _pack_sharded_index_pages(
+    idx_q: torch.Tensor,
+    kv: torch.Tensor | tuple[torch.Tensor, ...],
+    local_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    local_seq_lens: torch.Tensor,
+    local_start_loc: torch.Tensor,
+    world_size: int,
+    rank: int,
+    *,
+    topk: int,
+    page_limits: torch.Tensor,
+    init_blocks: int,
+) -> torch.Tensor:
+    score_args = (idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None)
+    key = kv[0] if isinstance(kv, (tuple, list)) else kv
+    if key.dtype in (torch.int8, torch.bfloat16) and can_pack_page_scores(local_table.shape[1], topk):
+        # Both C8 and BF16 return FP32 scores in the same layout.
+        scores = _minimax_m3_index_score(*score_args)
+        return pack_page_scores(
+            scores, local_seq_lens, page_limits, world_size, rank, topk, init_blocks, _MSA_INDEX_BLOCK_SIZE
+        )
+
+    columns, values = _minimax_m3_index_score_topk(*score_args, topk=topk, return_values=True)
+    return pack_local_candidates(
+        columns.reshape(-1, 1, topk),
+        cast(torch.Tensor, values).reshape(-1, 1, topk),
+        world_size,
+        rank,
+        1,
+        page_limits=page_limits,
+        init_blocks=init_blocks,
+    )
+
+
 @torch.no_grad()
 def minimax_m3_index_decode_sharded(
     idx_q: torch.Tensor,
@@ -738,17 +773,17 @@ def minimax_m3_index_decode_sharded(
         local_table = local_table.repeat_interleave(decode_query_len, dim=0)
         local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
         cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
-    columns, values = _minimax_m3_index_score_topk(
-        idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
-    )
-
-    heads, tokens, _ = columns.shape
-    packed = pack_local_candidates(
-        columns.reshape(heads * tokens, 1, topk),
-        cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
+    tokens = idx_q.shape[0]
+    packed = _pack_sharded_index_pages(
+        idx_q,
+        kv,
+        local_table,
+        cu_seqlens_q,
+        local_seq_lens,
+        local_start_loc,
         group.world_size,
         group.rank_in_group,
-        1,
+        topk=topk,
         page_limits=local_page_limits,
         init_blocks=init_blocks,
     )
