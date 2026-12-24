@@ -119,17 +119,16 @@ def minimax_m3_sparse_attn_union(
     max_query_len: int,
     max_seq_len: int,
     sm_scale: float,
-    output: torch.Tensor | None,
+    output: torch.Tensor,
     metadata: torch.Tensor,
     *,
     select_num_idx: torch.Tensor | None = None,
     indices_are_sorted: bool = False,
-) -> torch.Tensor:
+) -> None:
     """Union eight adjacent queries while preserving their exact selected KV sets.
 
     The caller selects supported geometry and supplies host-side capacities.
     Group boundaries restart for each request.
-    A whole-batch prefill can consume the allocated BF16 result directly.
     """
     from cann_ops_nn import union_sparse_gen_launch
     from cann_ops_transformer import generic_block_sparse_attention
@@ -180,7 +179,7 @@ def minimax_m3_sparse_attn_union(
         attn_mask=exact_mask,
         softmax_scale=sm_scale,
         return_softmax_lse=False,
-        attention_out_dtype=output.dtype if output is not None else torch.bfloat16,
+        attention_out_dtype=output.dtype,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_kv=None,
         seqused_kv=seq_lens,
@@ -195,4 +194,4 @@ def minimax_m3_sparse_attn_union(
         residual_block_mode=0,  # No separate residual block.
         is_consistent_topk=False,
     )
-    return result if output is None else output.copy_(result)
+    output.copy_(result)
