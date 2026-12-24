@@ -161,6 +161,7 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             weight = layer.weight.data
             if (
                 getattr(layer, "prefer_bf16_nz", False)
+                and not weight.is_meta
                 and weight.dtype == torch.bfloat16
                 and all(dim % 16 == 0 for dim in weight.shape)
                 and get_ascend_config().weight_nz_mode == 1
